@@ -37,26 +37,37 @@ def get_caller(db: DB, phone: str) -> Optional[dict[str, Any]]:
 
 def upsert_caller(db: DB, phone: str, name: str = "", notes: str = "") -> dict[str, Any]:
     phone = normalize_phone(phone)
-    existing = get_caller(db, phone)
-    if existing:
-        patch = {"last_seen": _now(), "visit_count": existing.get("visit_count", 0) + 1}
-        if name and not existing.get("name"):
-            patch["name"] = name
-        if db.mode == "memory":
+    if db.mode == "memory":
+        existing = get_caller(db, phone)
+        if existing:
+            patch = {"last_seen": _now(), "visit_count": existing.get("visit_count", 0) + 1}
+            if name and not existing.get("name"):
+                patch["name"] = name
             db.mem_update("callers", {"id": existing["id"]}, patch)
-        else:
-            db.execute("UPDATE callers SET last_seen=?, visit_count=? WHERE id=?",
-                       (patch["last_seen"], patch["visit_count"], existing["id"]))
-        return get_caller(db, phone) or existing
+            return {**existing, **patch}
     row = {"id": _uid("caller"), "phone": phone, "name": name, "first_seen": _now(),
            "last_seen": _now(), "visit_count": 1, "notes": notes, "prefs_json": "{}"}
-    db.insert("callers", row)
-    return row
+    if db.mode == "memory":
+        db.insert("callers", row)
+        return row
+    saved = db.one(
+        """INSERT INTO callers (id, phone, name, first_seen, last_seen, visit_count, notes, prefs_json)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT (phone) DO UPDATE SET
+               last_seen = excluded.last_seen, visit_count = callers.visit_count + 1
+           RETURNING *""",
+        tuple(row.values()),
+        commit=True,
+    )
+    return saved if saved and saved["id"] != row["id"] else row
 
 
 def caller_context_text(db: DB, phone: str) -> str:
     """Injected into the agent's context so repeat callers are recognized."""
-    c = get_caller(db, phone)
+    return format_caller_context(get_caller(db, phone))
+
+
+def format_caller_context(c: Optional[dict[str, Any]]) -> str:
     if not c or (c.get("visit_count", 0) <= 1 and not c.get("notes")):
         return "New caller — no prior history. Greet warmly and ask how you can help."
     name = c.get("name") or "this caller"
@@ -119,18 +130,15 @@ def book_appointment(db: DB, service: str, slot_id: str, name: str,
 
 # ---- job status ----
 def check_job_status(db: DB, phone: str = "", job_id: str = "") -> dict[str, Any]:
-    if job_id:
-        jobs = db.mem_find("jobs", id=job_id) if db.mode == "memory" \
-            else ([db.one("SELECT * FROM jobs WHERE id=?", (job_id))] if db.one("SELECT * FROM jobs WHERE id=?", (job_id,)) else [])
-        jobs = [j for j in jobs if j]
+    field, value = ("id", job_id) if job_id else ("phone", normalize_phone(phone))
+    if db.mode == "memory":
+        jobs = db.mem_find("jobs", **{field: value})
+        j = jobs[0] if jobs else None
     else:
-        phone = normalize_phone(phone)
-        jobs = db.mem_find("jobs", phone=phone) if db.mode == "memory" \
-            else db.rows("SELECT * FROM jobs WHERE phone=?", (phone,))
-    if not jobs:
+        j = db.one(f"SELECT * FROM jobs WHERE {field}=? LIMIT 1", (value,))
+    if not j:
         return {"status": "not_found",
                 "message": "I couldn't find a job for that. Could you double-check the phone number or job ID?"}
-    j = jobs[0]
     audit_log.record(db, "voice-agent", "job_status.checked", {"job_id": j["id"]})
     return {"status": "found", "job_id": j["id"], "service": j["service"],
             "job_status": j["status"], "scheduled_for": j["scheduled_for"],

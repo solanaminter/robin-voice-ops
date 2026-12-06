@@ -1,13 +1,17 @@
 """Offline unit tests for Robin Voice Ops core logic.
 
-All tests run against the in-memory backend — no API keys, no network.
+Tests use the in-memory backend or a temporary SQLite database.
 Run: .venv/bin/python -m pytest tests/ -q
 """
 import os
 import sys
 
+import pytest
+
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "api"))
 
+import memory
+import tool
 from _lib import approvals, audit as audit_log, tools
 from _lib.db import DB
 from _lib.session_config import build_session_update, PHASE_0_TOOLS, BOOK_TOOL
@@ -16,6 +20,13 @@ from _lib.session_config import build_session_update, PHASE_0_TOOLS, BOOK_TOOL
 def fresh_db():
     for k in ("DATABASE_URL", "ROBIN_DB_PATH"):
         os.environ.pop(k, None)
+    return DB()
+
+
+@pytest.fixture
+def sqlite_db(monkeypatch, tmp_path):
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.setenv("ROBIN_DB_PATH", str(tmp_path / "robin.db"))
     return DB()
 
 
@@ -96,12 +107,54 @@ def test_caller_memory_recognizes_returning():
     assert "RETURNING CALLER" in ctx and "Maria Lopez" in ctx
 
 
+def test_sqlite_caller_memory_reuses_profile(sqlite_db, monkeypatch):
+    monkeypatch.setattr(memory, "get_db", lambda: sqlite_db)
+    h = memory.handler.__new__(memory.handler)
+    h.query = lambda: {"phone": "4155550101"}
+    replies = []
+    h.send_json = replies.append
+
+    h.do_GET()
+    assert replies[-1]["profile"] is None
+    assert replies[-1]["context"].startswith("New caller")
+
+    h.read_json = lambda: {"phone": "4155550101", "name": "Maria Lopez"}
+    h.do_POST()
+    first = replies[-1]["profile"]
+    assert first["visit_count"] == 1
+    assert first["phone"] == "+14155550101"
+    assert replies[-1]["context"].startswith("New caller")
+
+    h.read_json = lambda: {"phone": "+14155550101", "name": "New name", "notes": "new notes"}
+    h.do_POST()
+    returning = replies[-1]
+    assert returning["profile"]["id"] == first["id"]
+    assert returning["profile"]["first_seen"] == first["first_seen"]
+    assert returning["profile"]["visit_count"] == 2
+    assert returning["profile"]["name"] == "Maria Lopez"
+    assert returning["profile"]["notes"] == ""
+    assert "RETURNING CALLER: Maria Lopez" in returning["context"]
+    h.do_GET()
+    assert replies[-1] == returning
+    assert tool._run(sqlite_db, "get_caller_profile", {"phone": "4155550101"}) == {
+        "status": "found", **returning,
+    }
+
+
 def test_job_status_lookup():
     db = fresh_db()
     r = tools.check_job_status(db, phone="4155550101")
     assert r["status"] == "found" and "en route" in r["job_status"]
     r2 = tools.check_job_status(db, phone="4155550999")
     assert r2["status"] == "not_found"
+
+
+def test_sqlite_job_status_lookup(sqlite_db):
+    by_id = tool._run(sqlite_db, "check_job_status", {"identifier": "job_7f3a21"})
+    assert by_id["status"] == "found" and by_id["job_id"] == "job_7f3a21"
+    assert tools.check_job_status(sqlite_db, phone="4155550101") == by_id
+    assert tools.check_job_status(sqlite_db, job_id="job_missing")["status"] == "not_found"
+    assert audit_log.verify_chain(sqlite_db) == {"ok": True, "entries": 2, "bad_seq": None}
 
 
 def test_faq_lookup():

@@ -25,7 +25,7 @@ def _run(db, name, args):
         phone = _parse.parse_phone(args.get("phone", "")) or args.get("phone", "")
         c = tools.get_caller(db, phone)
         return {"status": "found" if c else "new_caller", "profile": c,
-                "context": tools.caller_context_text(db, phone)}
+                "context": tools.format_caller_context(c)}
     if name == "check_availability":
         # LLM copies caller speech verbatim into `request`; parse server-side.
         req = args.get("request", "") or " ".join(

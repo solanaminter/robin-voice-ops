@@ -201,7 +201,7 @@ class DB:
             finally:
                 conn.close()
 
-    def rows(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
+    def rows(self, sql: str, params: tuple = (), *, commit: bool = False) -> list[dict[str, Any]]:
         with self._lock:
             if self.mode == "memory":
                 raise RuntimeError("memory backend does not support raw SQL")
@@ -210,12 +210,15 @@ class DB:
                 if self.mode == "sqlite":
                     conn.row_factory = sqlite3.Row
                 cur = conn.execute(self._q(sql, self.mode), params)
-                return [dict(r) for r in cur.fetchall()]
+                result = [dict(r) for r in cur.fetchall()]
+                if commit:
+                    conn.commit()
+                return result
             finally:
                 conn.close()
 
-    def one(self, sql: str, params: tuple = ()) -> Optional[dict[str, Any]]:
-        rs = self.rows(sql, params)
+    def one(self, sql: str, params: tuple = (), *, commit: bool = False) -> Optional[dict[str, Any]]:
+        rs = self.rows(sql, params, commit=commit)
         return rs[0] if rs else None
 
     def execute(self, sql: str, params: tuple = ()) -> int:

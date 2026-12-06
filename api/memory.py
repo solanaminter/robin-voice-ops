@@ -14,10 +14,10 @@ class handler(Handler):
         db = get_db()
         phone = self.query().get("phone", "")
         c = tools.get_caller(db, phone)
-        self.send_json({"profile": c, "context": tools.caller_context_text(db, phone)})
+        self.send_json({"profile": c, "context": tools.format_caller_context(c)})
 
     def do_POST(self):
         db = get_db()
         body = self.read_json()
         c = tools.upsert_caller(db, body.get("phone", ""), body.get("name", ""), body.get("notes", ""))
-        self.send_json({"profile": c, "context": tools.caller_context_text(db, body.get("phone", ""))})
+        self.send_json({"profile": c, "context": tools.format_caller_context(c)})
